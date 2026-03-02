@@ -64,7 +64,7 @@ def get_kth_occ_validspace_map(occ_npy_path, validspace_npy_path):
     
     # # Pad both occ_map and validspace_map with lidar_range_pix to account for the possible lidar range 
     laser_range_pix = 500 # 100 #lidar_sim_configs['laser_range_m'] * lidar_sim_configs['pixel_per_meter'] 
-    occ_map = np.pad(occ_map, int(laser_range_pix), mode='constant', constant_values=00)
+    occ_map = np.pad(occ_map, int(laser_range_pix), mode='constant', constant_values=1)  # Pad with OCCUPIED
     validspace_map = np.pad(validspace_map, int(laser_range_pix), mode='constant', constant_values=0)
 
     return occ_map, validspace_map

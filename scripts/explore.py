@@ -17,12 +17,19 @@ from collections import deque
 from queue import PriorityQueue
 from matplotlib.colors import LinearSegmentedColormap, ListedColormap
 
+import sys
+import os
+# Add lama directory to path for saicinpainting imports
+script_dir = os.path.dirname(os.path.abspath(__file__))
+root_path = os.path.dirname(script_dir)
+lama_path = os.path.join(root_path, 'lama')
+sys.path.insert(0, lama_path)
+sys.path.append(root_path)
+
 from lama_pred_utils import load_lama_model, visualize_prediction, get_lama_transform, convert_obsimg_to_model_input
 from calc_metrics_subdirectory import calculate_iou_kth
-import sys
-sys.path.append('../')
-from scripts import simple_mask_utils as smu 
-import scripts.sim_utils as sim_utils
+import simple_mask_utils as smu 
+import sim_utils
 import upen_baseline
 import matplotlib
 matplotlib.use('TkAgg')
@@ -36,13 +43,24 @@ def dummy_context_manager():
 
 
 def get_options_dict_from_yml(config_name):
-    cwd = os.getcwd()
-    hydra_config_dir_path = os.path.join(cwd, '../configs')
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    hydra_config_dir_path = os.path.join(os.path.dirname(script_dir), 'configs')
     print(hydra_config_dir_path)
-    with hydra.initialize_config_dir(config_dir=hydra_config_dir_path):
+    with hydra.initialize_config_dir(config_dir=hydra_config_dir_path, version_base=None):
         cfg = hydra.compose(config_name=config_name)
     options_dict = OmegaConf.to_container(cfg)
     options = OmegaConf.create(options_dict)
+    default_flow_logging = OmegaConf.create({
+        "enabled": False,
+        "save_every": 1,
+        "crop_radius": 128,
+        "include_prediction": True,
+        "output_dir": "flow_datasets",
+    })
+    if "flow_logging" in options:
+        options.flow_logging = OmegaConf.merge(default_flow_logging, options.flow_logging)
+    else:
+        options.flow_logging = default_flow_logging
     return options
 
 def update_mission_status(start_time, cur_step, mission_complete, fail_reason, mission_status_save_path):
@@ -80,6 +98,23 @@ def get_padded_gt_map(gt_map):
     lama_padding_transform = get_lama_padding_transform()
     padded_gt_map = lama_padding_transform(image=gt_map)['image']
     return padded_gt_map
+
+def extract_local_patch(grid, center, radius, pad_value=0.0):
+    """
+    Return a square patch of size (2*radius+1, 2*radius+1) centered at center (row, col).
+    Pads out-of-bound areas with pad_value.
+    """
+    if grid is None:
+        return None
+    arr = grid.detach().cpu().numpy() if torch.is_tensor(grid) else np.asarray(grid)
+    radius = int(radius)
+    if radius <= 0:
+        return arr.copy()
+    pad_width = ((radius, radius), (radius, radius))
+    arr_padded = np.pad(arr, pad_width, mode='constant', constant_values=pad_value)
+    r = int(center[0]) + radius
+    c = int(center[1]) + radius
+    return arr_padded[r - radius:r + radius + 1, c - radius:c + radius + 1]
 
 def is_locked_frontier_center_valid(locked_frontier_center, occ_grid_pyastar, cur_pose, collect_opts, pixel_per_meter):
     if locked_frontier_center is None:
@@ -124,7 +159,7 @@ def reselect_frontier_from_frontier_region_centers(frontier_region_centers, tota
 def determine_local_planner(mode):
     if mode == 'upen':
         return 'astar'
-    elif mode in ['nearest', 'visvar', 'visunk', 'nbv-2d', 'onlyvar', 'mapex', 'pipe', 'pw-nbv-2d']:
+    elif mode in ['nearest', 'visvar', 'visunk', 'nbv-2d', 'onlyvar', 'mapex', 'pipe', 'pw-nbv-2d', 'nbh']:
         return 'astar'
     elif mode == 'hector' or mode == 'hectoraug':
         return 'gradient'
@@ -237,11 +272,15 @@ def run_exploration_comparison_for_map(args):
 
 def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model, lama_map_transform, pred_vis_configs, lidar_sim_configs, mode, \
     start_pose, unknown_as_occ, use_distance_transform_for_planning, upen_config=None):
+    t = 0
+    mission_status_save_path = None
     try: 
         print("exp_title:", exp_title)
         start_exp_time = time.time()
         pixel_per_meter = lidar_sim_configs['pixel_per_meter']
         use_model = determine_use_model(mode) #determine if the mode requires lama model
+        flow_logging_cfg = collect_opts.flow_logging if hasattr(collect_opts, "flow_logging") else None
+        flow_logging_enabled = bool(flow_logging_cfg.enabled) if flow_logging_cfg is not None else False
 
         # Planner setup (Mapper, Planner)
         mapper = sim_utils.Mapper(occ_map, lidar_sim_configs, use_distance_transform_for_planning=use_distance_transform_for_planning)
@@ -263,9 +302,24 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         gt_map_save_path = os.path.join(exp_dir, 'gt_map.png')
         odom_npy_save_path = os.path.join(exp_dir, 'odom.npy')
 
+        # Flow logging setup
+        flow_logging_dir = None
+        flow_episode_samples = []
+        flow_meta = None
+        if flow_logging_enabled:
+            flow_logging_dir = os.path.join(exp_dir, 'flow_samples')
+            os.makedirs(flow_logging_dir, exist_ok=True)
+            flow_meta = {
+                "exp_title": exp_title,
+                "mode": mode,
+                "start_pose": start_pose.tolist() if hasattr(start_pose, "tolist") else list(start_pose),
+                "pixel_per_meter": pixel_per_meter,
+                "use_model": use_model,
+            }
+
 
         # Visualization Setup 
-        if mode in ['pipe', 'mapex']:
+        if mode in ['pipe', 'mapex', 'nbh']:
             plt_row = 2
             plt_col = 2
             fig, ax = plt.subplots(plt_row, plt_col, figsize=(20, 10))
@@ -291,6 +345,18 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
             mean_map = None
             lama_reduced_pred_var = None 
             padded_gt_map = None
+        elif mode in ['nearest', 'hector', 'hectoraug']:
+            plt_row = 1
+            plt_col = 2
+            fig, ax = plt.subplots(plt_row, plt_col, figsize=(20, 5))
+            ax_flatten = ax.flatten()
+            ax_gt = ax_flatten[0]
+            ax_obs = ax_flatten[1]
+            pred_maputils = None
+            var_map = None
+            mean_map = None
+            lama_reduced_pred_var = None
+            padded_gt_map = None
         else:
             raise ValueError(f"Unknown method: {mode}")
 
@@ -300,7 +366,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         update_mission_status(start_time=start_exp_time, cur_step=0, mission_complete=False, fail_reason="", mission_status_save_path=mission_status_save_path)
 
         #initial observation
-        cur_pose = start_pose
+        cur_pose = np.array(start_pose)
         mapper.observe_and_accumulate_given_pose(cur_pose)
         ind_to_move_per_step = 3
         pose_list = np.atleast_2d(cur_pose) # Assumes last pose is the current pose
@@ -328,6 +394,9 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         np.save(odom_npy_save_path, pose_list)
 
         locked_frontier_center = None
+        latest_padded_obs_map = None
+        latest_pred_mean_map = None
+        latest_pred_var_map = None
         
         ### Main Loop
         # Create a timestamp string with date and time, e.g. "20250319_155031"
@@ -433,6 +502,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                         # Predict map -----
                         pred_maputils = None
                         var_map = None
+                        var_map_np_for_flow = None
                         mean_map = None
                         padded_gt_map = None
                         if use_model:
@@ -456,12 +526,16 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                             # Get variance across batch dimension 
                             lama_pred_list = torch.stack(lama_pred_list)
                             var_map = torch.var(lama_pred_list, dim=0)
+                            var_map_np_for_flow = var_map.detach().cpu().numpy()
                             mean_map = np.mean(lama_pred_list.cpu().numpy(), axis=0)
 
                             pred_maputils = get_pred_maputils_from_viz(lama_pred_alltrain_viz)
                         
                         padded_obs_map = get_padded_obs_map(mapper.obs_map)
                         padded_gt_map = get_padded_gt_map(mapper.gt_map)
+                        latest_padded_obs_map = padded_obs_map.copy()
+                        latest_pred_mean_map = mean_map.copy() if mean_map is not None else None
+                        latest_pred_var_map = var_map_np_for_flow.copy() if var_map_np_for_flow is not None else None
 
                         if mode == 'upen': # not a frontier-based approach, but we will output UPEN RRT goal as a frontier to visit to use go to frontier logic
                             upen_path = None
@@ -519,6 +593,76 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                                     = frontier_planner.score_frontiers_pathwise(t, valid_frontiers_unscored, path_collection, pred_maputils, pred_vis_configs, \
                                                                             obs_map=padded_obs_map, mean_map=mean_map, var_map=var_map)    
                             
+                            elif mode == 'nbh':  # NBH: Plans on PREDICTED map, targets HIGH-VARIANCE regions
+                                # 1. Create planning grid from predicted map (threshold mean to binary)
+                                pred_occ_grid = np.ones_like(mean_map, dtype=np.float32) * np.inf
+                                # Free space: predicted occupancy < 0.5
+                                free_mask = mean_map < 0.5
+                                pred_occ_grid[free_mask] = 1.0
+                                # Also include currently observed free space
+                                obs_free_mask = padded_obs_map == 0
+                                pred_occ_grid[obs_free_mask] = 1.0
+                                pred_occ_grid = pred_occ_grid.astype(np.float32)
+                                
+                                # 2. Find hallucinated goals: high-variance regions in predicted-free, unknown area
+                                var_map_np = var_map.cpu().numpy() if hasattr(var_map, 'cpu') else var_map
+                                unknown_mask = (padded_obs_map == 0.5)  # Unknown cells
+                                hallucination_candidates = unknown_mask & free_mask  # Predicted free but not observed
+                                
+                                # 2b. IMPORTANT: Constrain to valid map area (exclude padding)
+                                # pd_size = 500 (defined earlier), only search within actual map area
+                                valid_area_mask = np.zeros_like(hallucination_candidates, dtype=bool)
+                                valid_area_mask[pd_size:-pd_size, pd_size:-pd_size] = True
+                                hallucination_candidates = hallucination_candidates & valid_area_mask
+                                
+                                # 2c. Also limit search radius from robot (max 300 pixels ~ 30m)
+                                max_search_radius = 300
+                                row_coords, col_coords = np.ogrid[:hallucination_candidates.shape[0], :hallucination_candidates.shape[1]]
+                                dist_from_robot = np.sqrt((row_coords - cur_pose[0])**2 + (col_coords - cur_pose[1])**2)
+                                distance_mask = dist_from_robot < max_search_radius
+                                hallucination_candidates = hallucination_candidates & distance_mask
+                                
+                                # Score by variance (higher = more interesting)
+                                candidate_scores = var_map_np.copy()
+                                candidate_scores[~hallucination_candidates] = -np.inf
+                                
+                                # Find top-k candidate positions as hallucinated goals
+                                flat_scores = candidate_scores.flatten()
+                                top_k = 10
+                                top_indices = np.argsort(flat_scores)[-top_k:]
+                                
+                                # Select best reachable hallucinated goal
+                                locked_frontier_center = None
+                                for idx in reversed(top_indices):
+                                    if flat_scores[idx] < 0:
+                                        continue
+                                    goal_r, goal_c = np.unravel_index(idx, candidate_scores.shape)
+                                    # Check if reachable on predicted map
+                                    test_path = pyastar2d.astar_path(pred_occ_grid, cur_pose, (goal_r, goal_c), allow_diagonal=False)
+                                    if test_path is not None:
+                                        locked_frontier_center = np.array([goal_r, goal_c])
+                                        dist = np.linalg.norm(locked_frontier_center - cur_pose)
+                                        print(f"NBH: Selected hallucinated goal at {locked_frontier_center}, var={flat_scores[idx]:.3f}, dist={dist:.0f}px")
+                                        break
+                                
+                                # Fallback to frontier if no hallucinated goal found
+                                if locked_frontier_center is None:
+                                    print("NBH: No reachable hallucinated goal, falling back to best frontier")
+                                    frontier_region_centers, frontier_cost_list, viz_most_flooded_grid, viz_medium_flooded_grid, best_ind, medium_ind = \
+                                            frontier_planner.score_frontiers(frontier_region_centers_unscored, cur_pose, \
+                                                                            pose_list, pred_maputils, pred_vis_configs, \
+                                                                                obs_map=padded_obs_map, mean_map=mean_map, var_map=var_map)
+                                    if len(frontier_region_centers) > 0:
+                                        locked_frontier_center = frontier_region_centers[np.argmin(frontier_cost_list)]
+                                else:
+                                    # Use frontier list for visualization but we have NBH target
+                                    frontier_region_centers = frontier_region_centers_unscored
+                                    frontier_cost_list = np.zeros(len(frontier_region_centers))
+                                    viz_most_flooded_grid = None
+                                    viz_medium_flooded_grid = None
+                                    best_ind = 0
+                                    medium_ind = 0
+                            
                             else: # Do point-wise method
                                 frontier_region_centers, frontier_cost_list, viz_most_flooded_grid, viz_medium_flooded_grid, best_ind, medium_ind = \
                                         frontier_planner.score_frontiers(frontier_region_centers_unscored, cur_pose, \
@@ -559,6 +703,19 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
 
                 # Local planning
                 chosen_local_planner = determine_local_planner(mode) # astar or gradient
+
+                flow_obs_patch = None
+                flow_mean_patch = None
+                flow_var_patch = None
+                if flow_logging_enabled and latest_padded_obs_map is not None:
+                    flow_crop_radius = getattr(flow_logging_cfg, "crop_radius", 0)
+                    if flow_crop_radius > 0:
+                        flow_obs_patch = extract_local_patch(latest_padded_obs_map, cur_pose, flow_crop_radius, pad_value=0.5)
+                        if flow_logging_cfg.include_prediction:
+                            if latest_pred_mean_map is not None:
+                                flow_mean_patch = extract_local_patch(latest_pred_mean_map, cur_pose, flow_crop_radius, pad_value=0.0)
+                            if latest_pred_var_map is not None:
+                                flow_var_patch = extract_local_patch(latest_pred_var_map, cur_pose, flow_crop_radius, pad_value=0.0)
                 
                 if chosen_local_planner == 'astar':
                     path = pyastar2d.astar_path(occ_grid_pyastar, cur_pose, locked_frontier_center, allow_diagonal=False)
@@ -583,6 +740,23 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                         cur_pose = next_pose
                 else:
                     raise ValueError("Invalid local planner: {}".format(chosen_local_planner))
+
+                if flow_logging_enabled and (t % getattr(flow_logging_cfg, "save_every", 1) == 0):
+                    flow_sample = {
+                        "timestamp": int(t),
+                        "cur_pose": np.array(cur_pose).astype(np.int32),
+                        "next_pose": np.array(next_pose).astype(np.int32),
+                        "delta": (np.array(next_pose) - np.array(cur_pose)).astype(np.int32),
+                        "locked_frontier": np.array(locked_frontier_center).astype(np.int32) if locked_frontier_center is not None else None,
+                        "frontier_region_centers": np.array(frontier_region_centers).astype(np.int32) if frontier_region_centers is not None else None,
+                        "path_prefix": path[:min(25, len(path))].copy() if chosen_local_planner == 'astar' and path is not None else None,  # Save up to 25 waypoints for trajectory training
+                        "obs_patch": flow_obs_patch.copy() if flow_obs_patch is not None else None,
+                        "pred_mean_patch": flow_mean_patch.copy() if flow_mean_patch is not None else None,
+                        "pred_var_patch": flow_var_patch.copy() if flow_var_patch is not None else None,
+                        "mode": mode,
+                        "mission_failed": mission_failed,
+                    }
+                    flow_episode_samples.append(flow_sample)
                 
                 if collect_opts.log_iou: # Toggle: Do real-time iou check
                     _, _, _, _, lama_pred_alltrain_viz_t = \
@@ -854,17 +1028,28 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
             else:
                 update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=True, fail_reason="", mission_status_save_path=mission_status_save_path)
                 print("\033[94mMission complete for {}!\033[0m".format(exp_title))
+
+            if flow_logging_enabled and flow_episode_samples:
+                flow_save_name = f"{exp_title}_flow_samples.npz"
+                flow_save_path = os.path.join(flow_logging_dir, flow_save_name)
+                np.savez_compressed(
+                    flow_save_path,
+                    samples=np.array(flow_episode_samples, dtype=object),
+                    meta=flow_meta
+                )
+                print(f"Saved {len(flow_episode_samples)} flow samples to {flow_save_path}")
     except Exception as e:
         print("\033[93mMission failed with exception for {}!\033[0m".format(exp_title))
         print(e)
         # print the exception and line number 
         print(traceback.format_exc())
-        update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason=str(e), mission_status_save_path=mission_status_save_path)
+        if mission_status_save_path:
+            update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason=str(e), mission_status_save_path=mission_status_save_path)
     
 def determine_use_model(mode):
-    possible_mode_list = 'nearest', 'nbv-2d', 'onlyvar', 'visunk', 'visvar', 'mapex', 'upen', 'hectoraug', 'pipe', 'pw-nbv-2d'
+    possible_mode_list = 'nearest', 'nbv-2d', 'onlyvar', 'visunk', 'visvar', 'mapex', 'upen', 'hectoraug', 'pipe', 'pw-nbv-2d', 'nbh'
     assert mode in possible_mode_list, "mode must be one of {}".format(possible_mode_list)
-    if mode == 'onlyvar' or mode == 'visunk' or mode == 'visvar' or mode == 'mapex' or mode == 'pipe':
+    if mode == 'onlyvar' or mode == 'visunk' or mode == 'visvar' or mode == 'mapex' or mode == 'pipe' or mode == 'nbh':
         use_model = True 
     elif mode == 'nearest' or mode == 'nbv-2d'  or mode == 'pw-nbv-2d': 
         use_model = False
@@ -878,20 +1063,22 @@ def determine_use_model(mode):
 
 
 if __name__ == '__main__':
-    data_collect_config_name = 'base.yaml' #customize yaml file, as needed
-    today = datetime.today()
-    output_subdirectory_name = str(today.year)+"{:02d}".format(today.month)+"{:02d}".format(today.day)+'_test'
+    data_collect_config_name = 'local-data-collect.yaml'
+    output_subdirectory_name = 'data_collect_for_lama'
+
     parser = argparse.ArgumentParser()
+    parser.add_argument('--config', default=data_collect_config_name, help='Config YAML filename')
     parser.add_argument('--collect_world_list', nargs='+', help='List of worlds to collect data from')
     parser.add_argument('--start_pose', nargs='+', help='List of start pose')
+    parser.add_argument('--mode', help='Override modes_to_test with a single mode')
+    parser.add_argument('--num_data', type=int, help='Override num_data_per_world')
     args = parser.parse_args()
     
-    # Auto-detect root path (PIPE directory is parent of scripts directory)
     script_dir = os.path.dirname(os.path.abspath(__file__))
     root_path = os.path.dirname(script_dir)
     
-    collect_opts = get_options_dict_from_yml(data_collect_config_name)
-    collect_opts.root_path = root_path  # Set root_path dynamically
+    collect_opts = get_options_dict_from_yml(args.config)
+    collect_opts.root_path = root_path
     if args.collect_world_list is not None:
         collect_opts.collect_world_list = args.collect_world_list
     if args.start_pose is not None: 
@@ -899,9 +1086,18 @@ if __name__ == '__main__':
         for pose_elem in args.start_pose:
             start_pose.append(int(pose_elem))
         collect_opts.start_pose = start_pose
+    if args.mode is not None:
+        collect_opts.modes_to_test = [args.mode]
+    if args.num_data is not None:
+        collect_opts.num_data_per_world = args.num_data
 
-    kth_map_folder_path = os.path.join(root_path, 'kth_test_maps')
-    kth_map_paths = os.listdir(kth_map_folder_path)
+    # Map folder: use kth_map_folder_path from config, fallback to kth_test_maps/
+    if hasattr(collect_opts, 'kth_map_folder_path') and collect_opts.kth_map_folder_path is not None:
+        kth_map_folder_path = collect_opts.kth_map_folder_path
+    else:
+        kth_map_folder_path = os.path.join(root_path, 'kth_test_maps')
+    
+    kth_map_paths = sorted(os.listdir(kth_map_folder_path))
 
     if collect_opts.collect_world_list is not None:
         kth_map_paths_collect = []
@@ -912,34 +1108,46 @@ if __name__ == '__main__':
 
     kth_map_folder_paths = [os.path.join(kth_map_folder_path, p) for p in kth_map_paths] * collect_opts.num_data_per_world
 
-    # Make output_subdirectory_name if it doesn't exist 
     output_root_dir = os.path.join(root_path, collect_opts.output_folder_name, output_subdirectory_name)
     if not os.path.exists(output_root_dir):
         os.makedirs(output_root_dir)
     
-    model_list = []
-    device = collect_opts.lama_device
+    print(f"Map folder: {kth_map_folder_path}")
+    print(f"Maps to process: {len(kth_map_paths)}")
+    print(f"Total runs: {len(kth_map_folder_paths)} ({len(kth_map_paths)} maps x {collect_opts.num_data_per_world} repeats)")
+    print(f"Modes: {collect_opts.modes_to_test}")
+    print(f"Output: {output_root_dir}")
 
-    #ensemble of lama models (G_i; G_1, G_2, G_3 in the paper) - fine-tuned with split, smaller training sets
-    if collect_opts.ensemble_folder_name is not None:
-        ensemble_folder_name = collect_opts.ensemble_folder_name
-        ensemble_folder_path = os.path.join(root_path, 'pretrained_models', ensemble_folder_name)
-        ensemble_model_dirs = sorted(os.listdir(ensemble_folder_path))
-        for ensemble_model_dir in ensemble_model_dirs:
-            ensemble_model_path = os.path.join(ensemble_folder_path, ensemble_model_dir)
-            model = load_lama_model(ensemble_model_path, device=collect_opts.lama_device)
-            print("Loaded model: ", ensemble_model_dir)
-            model_list.append(model)
+    # Only load LAMA models if any mode requires them
+    model_list = []
+    lama_model = None
+    lama_map_transform = None
+    needs_model = any(determine_use_model(m) for m in collect_opts.modes_to_test)
     
-    #setup a big lama model (G in the paper) - fine-tuned with the entire training set
-    big_lama_path = os.path.join(root_path, 'pretrained_models', collect_opts.big_lama_model_folder_name)
-    lama_model = load_lama_model(big_lama_path, device=collect_opts.lama_device)
-    lama_map_transform = get_lama_transform(collect_opts.lama_transform_variant, collect_opts.lama_out_size)
+    if needs_model:
+        device = collect_opts.lama_device
+        print(f"Using device: {device}")
+
+        if collect_opts.ensemble_folder_name is not None:
+            ensemble_folder_name = collect_opts.ensemble_folder_name
+            ensemble_folder_path = os.path.join(root_path, 'pretrained_models', ensemble_folder_name)
+            ensemble_model_dirs = sorted(os.listdir(ensemble_folder_path))
+            for ensemble_model_dir in ensemble_model_dirs:
+                ensemble_model_path = os.path.join(ensemble_folder_path, ensemble_model_dir)
+                model = load_lama_model(ensemble_model_path, device=collect_opts.lama_device)
+                print("Loaded model: ", ensemble_model_dir)
+                model_list.append(model)
+        
+        big_lama_path = os.path.join(root_path, 'pretrained_models', collect_opts.big_lama_model_folder_name)
+        lama_model = load_lama_model(big_lama_path, device=collect_opts.lama_device)
+        lama_map_transform = get_lama_transform(collect_opts.lama_transform_variant, collect_opts.lama_out_size)
+    else:
+        print("Skipping LAMA model loading (nearest mode does not require models)")
 
     run_exploration_args = []
-    for kth_map_folder_path in kth_map_folder_paths:
+    for kth_map_folder_path_i in kth_map_folder_paths:
         args_dict = {
-            'map_folder_path': kth_map_folder_path,
+            'map_folder_path': kth_map_folder_path_i,
             'models_list': model_list,
             'lama_model': lama_model,
             'lama_map_transform': lama_map_transform,

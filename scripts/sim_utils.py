@@ -15,7 +15,7 @@ from shapely.ops import unary_union
 # custom imports
 import sys
 sys.path.append('../')
-from scripts import simple_mask_utils as smu
+import simple_mask_utils as smu
 
 def makePyOMap(occ_grid):
     return range_libc.PyOMap(occ_grid)
@@ -28,8 +28,7 @@ def psuedo_traj_controller(plan_x, plan_y, plan_ind_to_use):
     next_pose = np.array([plan_x[plan_ind_to_use], plan_y[plan_ind_to_use]]).astype(int)
     return next_pose
 
-def get_kth_occ_validspace_map(occ_npy_path, validspace_npy_path):
-    block_size_pix = 2
+def get_kth_occ_validspace_map(occ_npy_path, validspace_npy_path, block_size_pix=2):
     # Load npy path which has value either 0: occupied and 254: free 
     # and Convert to occupancy map (0: unknown, 1: occupied, 2: free)
     occ_npy = np.load(occ_npy_path)
@@ -38,26 +37,22 @@ def get_kth_occ_validspace_map(occ_npy_path, validspace_npy_path):
     occ_map[occ_npy == 0] = 1 # occupied
     occ_map[occ_npy == 254] = 2 # free
 
-    # Make the image block_size_pix X smaller for faster planning, when interpolating choose the cell with lower number (occupied)
-    occ_map = block_reduce(occ_map, block_size=(block_size_pix, block_size_pix), func=np.min, cval=1)
+    if block_size_pix > 1:
+        occ_map = block_reduce(occ_map, block_size=(block_size_pix, block_size_pix), func=np.min, cval=1)
     assert np.min(occ_map) == 1, "kth_occ_map should be 1 (occupied) or 2 (free). There is unknown..."
-    # Convert occ_map to what is needed for mask_utils
-    # before: (0: unknown, 1: occupied, 2: free)
-    # after: (0: free, 0.5: unknown, 1: occupied)
     occ_map = smu.convert_012_labels_to_maskutils_labels(occ_map)
     
-    # Load validspace_npy_path which has value either 0: not space, > 0: space
-    # import pdb; pdb.set_trace()
     validspace_npy = np.load(validspace_npy_path)
     validspace_map = np.zeros_like(validspace_npy)
     validspace_map[validspace_npy > 0] = 1 # space
     validspace_map[validspace_npy == 0] = 0 # not space
-    # Make the image block_size_pix X smaller for faster planning, when interpolating choose the cell with higher number (space)
-    validspace_map = block_reduce(validspace_map, block_size=(block_size_pix, block_size_pix), func=np.max, cval=0)
+    if block_size_pix > 1:
+        validspace_map = block_reduce(validspace_map, block_size=(block_size_pix, block_size_pix), func=np.max, cval=0)
     
     # # Pad both occ_map and validspace_map with lidar_range_pix to account for the possible lidar range 
+    # IMPORTANT: Pad with 1 (occupied) to prevent lidar from seeing through map boundaries!
     laser_range_pix = 500 # 100 #lidar_sim_configs['laser_range_m'] * lidar_sim_configs['pixel_per_meter'] 
-    occ_map = np.pad(occ_map, int(laser_range_pix), mode='constant', constant_values=00)
+    occ_map = np.pad(occ_map, int(laser_range_pix), mode='constant', constant_values=1)  # Pad with OCCUPIED
     validspace_map = np.pad(validspace_map, int(laser_range_pix), mode='constant', constant_values=0)
 
     return occ_map, validspace_map
@@ -69,8 +64,8 @@ class FrontierPlanner():
     def __init__(self, score_mode=None):
         self.region_size_threshold = 10 # Filters out frontier regions that are smaller than this
         self.score_mode = score_mode
-        assert score_mode in ['nearest', 'visvar', 'visunk','nbv-2d','onlyvar', 'mapex', 'hector', 'hectoraug', 'pipe', 'pw-nbv-2d'],\
-            "score_mode must be one of ['nearest', 'visvar', 'visunk','nbv-2d','onlyvar', 'mapex', 'hector, 'hectoraug', 'pipe', 'pw-nbv-2d']"
+        assert score_mode in ['nearest', 'visvar', 'visunk','nbv-2d','onlyvar', 'mapex', 'hector', 'hectoraug', 'pipe', 'pw-nbv-2d', 'flow', 'nbh'],\
+            "score_mode must be one of ['nearest', 'visvar', 'visunk','nbv-2d','onlyvar', 'mapex', 'hector, 'hectoraug', 'pipe', 'pw-nbv-2d', 'flow', 'nbh']"
     def get_frontier_centers_given_obs_map(self, obs_map):
         """
         Get frontier centers given global observed map. 
